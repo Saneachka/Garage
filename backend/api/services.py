@@ -1,3 +1,4 @@
+from backend.logic.list_filters import search
 from decimal import Decimal
 from typing import List, Optional
 
@@ -48,16 +49,23 @@ def get_or_404(db: Session, service_id: int) -> Service:
 
 
 @router.get("", response_model=List[ServiceOut])
-def list_services(db: Session = Depends(get_db)):
-    """Каталог: только активные услуги, вход не нужен."""
-    return db.scalars(
-        select(Service).where(Service.is_active.is_(True)).order_by(Service.name)
-    ).all()
+def list_services(q: Optional[str] = None, sort: str = "name", db: Session = Depends(get_db)):
+    query = search(select(Service).where(Service.is_active.is_(True)), q, Service.name)
+    return db.scalars(sort_services(query, sort)).all()
+
+
+def sort_services(query, sort):
+    column = {"name": Service.name, "price": Service.price, "duration_minutes": Service.duration_minutes}.get(sort, Service.name)
+    return query.order_by(column, Service.id)
 
 
 @router.get("/all", response_model=List[ServiceOut], dependencies=[Depends(require_roles("admin"))])
-def list_all_services(db: Session = Depends(get_db)):
-    return db.scalars(select(Service).order_by(Service.name)).all()
+def list_all_services(q: Optional[str] = None, sort: str = "name", active: Optional[bool] = None,
+                      db: Session = Depends(get_db)):
+    query = search(select(Service), q, Service.name, Service.description)
+    if active is not None:
+        query = query.where(Service.is_active == active)
+    return db.scalars(sort_services(query, sort)).all()
 
 
 @router.get("/{service_id}", response_model=ServiceOut)

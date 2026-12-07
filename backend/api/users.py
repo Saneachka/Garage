@@ -1,3 +1,4 @@
+from backend.logic.list_filters import search
 from datetime import datetime
 from typing import List, Optional
 
@@ -144,19 +145,23 @@ def delete_account(data: PasswordConfirm, response: Response,
 
 @users_router.get("", response_model=List[UserOut])
 def list_users(role: Optional[str] = None, q: Optional[str] = None,
-               include_deleted: bool = False, db: Session = Depends(get_db)):
+               include_deleted: bool = False, blocked: Optional[bool] = None,
+               exclude_group_id: Optional[int] = None, db: Session = Depends(get_db)):
     query = select(User)
     if role:
         role_row = db.scalar(select(Role).where(Role.code == role))
         if role_row is None:
             return []
         query = query.where(User.role_id == role_row.id)
-    if q:
-        like = "%" + q.strip() + "%"
-        query = query.where(or_(User.full_name.ilike(like), User.email.ilike(like),
-                                User.phone.ilike(like)))
-    if not include_deleted:
+    query = search(query, q, User.full_name, User.email, User.phone)
+    if blocked is True:
+        query = query.where(User.deleted_at.is_not(None))
+    elif not include_deleted or blocked is False:
         query = query.where(User.deleted_at.is_(None))
+    if exclude_group_id is not None:
+        query = query.where(~select(UserGroupMember.user_id).where(
+            UserGroupMember.group_id == exclude_group_id, UserGroupMember.user_id == User.id
+        ).exists())
     users = db.scalars(query.order_by(User.id).limit(500)).all()
     return [user_out(db, u) for u in users]
 
@@ -289,8 +294,8 @@ def get_group_or_404(db: Session, group_id: int) -> UserGroup:
 
 
 @groups_router.get("", response_model=List[GroupOut])
-def list_groups(db: Session = Depends(get_db)):
-    return db.scalars(select(UserGroup).order_by(UserGroup.name)).all()
+def list_groups(q: Optional[str] = None, db: Session = Depends(get_db)):
+    return db.scalars(search(select(UserGroup), q, UserGroup.name).order_by(UserGroup.name)).all()
 
 
 @groups_router.post("", response_model=GroupOut, status_code=201)

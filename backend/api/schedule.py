@@ -1,3 +1,4 @@
+from backend.logic.list_filters import search
 from datetime import date, datetime, time, timedelta
 from typing import List, Optional
 
@@ -131,6 +132,7 @@ class SlotOut(BaseModel):
     starts_at: datetime
     ends_at: datetime
     is_available: bool
+    appointment_id: Optional[int] = None
 
 
 def has_overlap(db: Session, master_id: int, starts: datetime, ends: datetime) -> bool:
@@ -184,6 +186,7 @@ def list_all_slots(
     master_user_id: Optional[int] = None,
     date_from: Optional[date] = None,
     date_to: Optional[date] = None,
+    q: Optional[str] = None, available: Optional[bool] = None,
     user: User = Depends(require_roles("admin", "master")),
     db: Session = Depends(get_db),
 ):
@@ -191,7 +194,18 @@ def list_all_slots(
     if db.get(Role, user.role_id).code == "master":
         master_user_id = user.id
     query = apply_filters(select(ScheduleSlot), master_user_id, date_from, date_to)
-    return db.scalars(query.order_by(ScheduleSlot.starts_at).limit(500)).all()
+    if available is not None:
+        query = query.where(ScheduleSlot.is_available == available)
+    if q and q.strip():
+        from sqlalchemy import String, cast, func
+        query = query.join(User, User.id == ScheduleSlot.master_user_id)
+        query = search(query, q, User.full_name, func.substr(cast(ScheduleSlot.starts_at, String), 12, 5),
+                       func.substr(cast(ScheduleSlot.ends_at, String), 12, 5))
+    slots = db.scalars(query.order_by(ScheduleSlot.starts_at).limit(500)).all()
+    links = dict(db.execute(select(AppointmentSlot.slot_id, AppointmentSlot.appointment_id)
+                            .where(AppointmentSlot.slot_id.in_([slot.id for slot in slots]))).all())
+    return [SlotOut.model_validate(slot).model_copy(update={"appointment_id": links.get(slot.id)})
+            for slot in slots]
 
 
 @slots_router.post("", response_model=SlotOut, status_code=201,

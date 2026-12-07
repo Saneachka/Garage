@@ -1,6 +1,7 @@
+from backend.logic.list_filters import appointment_filters, customer_columns, with_customer
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -10,8 +11,8 @@ from sqlalchemy.orm import Session
 from backend.api.auth import require_roles
 from backend.core.database import get_db
 from backend.core.models import (
-    Appointment, AppointmentService, AppointmentSlot, Role, ScheduleSlot,
-    Service, User, Vehicle,
+    Appointment, AppointmentService, AppointmentSlot, Diagnostic, Role, ScheduleSlot,
+    Service, User, Vehicle, WorkOrder,
 )
 from backend.logic.order_logic import ORDER_STATUS, PartIn, create_order, get_order
 
@@ -94,6 +95,9 @@ class AppointmentOut(BaseModel):
     services: List[ServiceLine]
     total_price: Decimal
     work_order_id: Optional[int] = None
+    vehicle_label: str
+    plate_number: Optional[str]
+    client_name: str
 
 
 # ---------- вспомогательное ----------
@@ -126,10 +130,15 @@ def to_out(db: Session, a: Appointment) -> AppointmentOut:
     order = get_order(db, a.id)
     total = order.total_cost if order is not None else sum(
         (l.quoted_price for l in lines), Decimal("0"))
+    vehicle = db.get(Vehicle, a.vehicle_id)
+    client = db.get(User, a.client_user_id)
     return AppointmentOut(
         id=a.id,
         client_user_id=a.client_user_id,
         vehicle_id=a.vehicle_id,
+        vehicle_label=f"{vehicle.brand} {vehicle.model}",
+        plate_number=vehicle.plate_number,
+        client_name=client.full_name,
         master_user_id=first.master_user_id,
         slot_id=a.slot_id,
         slot_ids=list(slot_ids),
@@ -185,9 +194,9 @@ def collect_block(db: Session, start_slot_id: int, total_minutes: float) -> List
     candidates = db.scalars(
         select(ScheduleSlot)
         .where(ScheduleSlot.master_user_id == first.master_user_id,
-               ScheduleSlot.starts_at >= first.starts_at)
+               ScheduleSlot.starts_at >= first.starts_at,
+               ScheduleSlot.starts_at < datetime.combine(first.starts_at.date() + timedelta(days=1), time.min))
         .order_by(ScheduleSlot.starts_at)
-        .limit(48)
     ).all()
 
     block, covered, prev_end = [], 0.0, None
@@ -209,29 +218,6 @@ def collect_block(db: Session, start_slot_id: int, total_minutes: float) -> List
         detail="Подряд свободно только %d мин, а нужно %d мин. Выберите другое время"
                % (covered, total_minutes),
     )
-
-
-def free_block(db: Session, master_id: int, starts_at: datetime,
-               total_minutes: float) -> Optional[List[ScheduleSlot]]:
-    """Подряд идущие свободные слоты мастера от точного времени starts_at, либо None."""
-    candidates = db.scalars(
-        select(ScheduleSlot)
-        .where(ScheduleSlot.master_user_id == master_id, ScheduleSlot.starts_at >= starts_at)
-        .order_by(ScheduleSlot.starts_at)
-        .limit(48)
-    ).all()
-    if not candidates or candidates[0].starts_at != starts_at:
-        return None
-    block, covered, prev_end = [], 0.0, None
-    for s in candidates:
-        if (prev_end is not None and s.starts_at != prev_end) or not s.is_available:
-            return None
-        block.append(s)
-        covered += slot_minutes(s)
-        prev_end = s.ends_at
-        if covered >= total_minutes:
-            return block
-    return None
 
 
 def claim_slots(db: Session, slot_ids: List[int]):
@@ -266,9 +252,8 @@ def apply_status(db: Session, a: Appointment, new_status: str):
     a.status = new_status
     order = get_order(db, a.id)
     if order is not None:
-        order.status = ORDER_STATUS[new_status]
-        if new_status == "completed":
-            order.completed_at = datetime.utcnow()
+        order.status = ORDER_STATUS.get(new_status, "new")
+        order.completed_at = (order.completed_at or datetime.utcnow()) if new_status == "completed" else None
     if new_status == "cancelled":
         release_slots(db, a.id)
 
@@ -284,7 +269,7 @@ def add_service_lines(db: Session, appointment: Appointment, services: List[Serv
 @router.post("", response_model=AppointmentOut, status_code=201)
 def create_appointment(data: AppointmentIn, user: User = Depends(require_roles("client")),
                        db: Session = Depends(get_db)):
-    vehicle = db.get(Vehicle, data.vehicle_id)
+    vehicle = db.get(Vehicle, data.vehicle_id, with_for_update=True)
     if vehicle is None or vehicle.client_user_id != user.id or vehicle.archived_at is not None:
         raise HTTPException(status_code=404, detail="Автомобиль не найден")
 
@@ -319,7 +304,7 @@ def create_appointment_by_admin(data: AdminAppointmentIn,
     client = db.get(User, data.client_user_id)
     if client is None or client.deleted_at is not None or role_code(client, db) != "client":
         raise HTTPException(status_code=404, detail="Клиент не найден")
-    vehicle = db.get(Vehicle, data.vehicle_id)
+    vehicle = db.get(Vehicle, data.vehicle_id, with_for_update=True)
     if vehicle is None or vehicle.client_user_id != client.id or vehicle.archived_at is not None:
         raise HTTPException(status_code=404, detail="Автомобиль этого клиента не найден")
     get_active_master(db, data.master_user_id)
@@ -373,6 +358,10 @@ def create_appointment_by_admin(data: AdminAppointmentIn,
 @router.get("", response_model=List[AppointmentOut])
 def list_appointments(
     status: Optional[str] = None,
+    q: Optional[str] = None, date_from: Optional[date] = None, date_to: Optional[date] = None,
+    master_user_id: Optional[int] = None,
+    vehicle_id: Optional[int] = None,
+    eligible_for: Optional[Literal["work_order", "diagnostic"]] = None,
     scope: Optional[str] = None,  # upcoming = предстоящие, history = история
     user: User = Depends(require_roles("client", "master", "admin")),
     db: Session = Depends(get_db),
@@ -384,6 +373,19 @@ def list_appointments(
     elif code == "master":
         query = query.where(ScheduleSlot.master_user_id == user.id)
 
+    if vehicle_id is not None:
+        query = query.where(Appointment.vehicle_id == vehicle_id)
+    if eligible_for == "work_order":
+        query = query.where(
+            Appointment.status.in_(("confirmed", "in_progress")),
+            ~select(WorkOrder.id).where(WorkOrder.appointment_id == Appointment.id).exists(),
+        )
+    elif eligible_for == "diagnostic":
+        query = query.where(
+            Appointment.status.in_(("confirmed", "in_progress", "completed")),
+            ~select(Diagnostic.id).where(Diagnostic.appointment_id == Appointment.id).exists(),
+        )
+
     now = datetime.now()
     if status:
         query = query.where(Appointment.status == status)
@@ -391,6 +393,20 @@ def list_appointments(
         query = query.where(Appointment.status.in_(ACTIVE), Appointment.ends_at >= now)
     elif scope == "history":
         query = query.where((Appointment.status.notin_(ACTIVE)) | (Appointment.ends_at < now))
+    query = appointment_filters(query, None, date_from, date_to, master_user_id, ScheduleSlot.master_user_id)
+    if scope == "active":
+        query = query.where(Appointment.status.in_(ACTIVE))
+    elif scope == "closed":
+        query = query.where(Appointment.status.notin_(ACTIVE))
+    if q and q.strip():
+        query = with_customer(query)
+        from sqlalchemy import String, cast, or_
+        for word in q.split():
+            services = select(AppointmentService.appointment_id).join(Service).where(
+                Service.name.icontains(word, autoescape=True))
+            query = query.where(or_(Appointment.id.in_(services),
+                *(cast(column, String).icontains(word, autoescape=True)
+                  for column in (Appointment.id, *customer_columns))))
     items = db.scalars(query.order_by(Appointment.starts_at.desc()).limit(500)).all()
     return [to_out(db, a) for a in items]
 
@@ -403,21 +419,95 @@ def availability(day: date, master_user_id: int, service_ids: List[int] = Query(
     get_active_master(db, master_user_id)
     services = get_active_services(db, service_ids)
     total = sum(s.duration_minutes for s in services)
-    day_start = datetime.combine(day, time.min)
+    return available_blocks(db, day, master_user_id, total)
+
+
+@router.get("/{appointment_id}/reschedule-availability")
+def reschedule_availability(
+    appointment_id: int, day: date, master_user_id: int,
+    user: User = Depends(require_roles("client", "admin")),
+    db: Session = Depends(get_db),
+):
+    appointment = get_visible(db, appointment_id, user)
+    if appointment.status not in OPEN:
+        raise HTTPException(status_code=409, detail="Эту запись нельзя перенести")
+    get_active_master(db, master_user_id)
+    total = reschedule_duration(db, appointment)
+    return available_blocks(db, day, master_user_id, total)
+
+
+def reschedule_duration(db: Session, appointment: Appointment) -> float:
     slots = db.scalars(
         select(ScheduleSlot)
-        .where(ScheduleSlot.master_user_id == master_user_id,
-               ScheduleSlot.starts_at >= max(day_start, datetime.now()),
-               ScheduleSlot.starts_at < day_start + timedelta(days=1),
-               ScheduleSlot.is_available.is_(True))
+        .join(AppointmentSlot, AppointmentSlot.slot_id == ScheduleSlot.id)
+        .where(AppointmentSlot.appointment_id == appointment.id)
         .order_by(ScheduleSlot.starts_at)
     ).all()
+    if not slots or any(prev.ends_at != nxt.starts_at for prev, nxt in zip(slots, slots[1:])):
+        raise HTTPException(status_code=409, detail="Эту запись нельзя перенести одним интервалом")
+    return sum(slot_minutes(slot) for slot in slots)
+
+def available_blocks(db: Session, day: date, master_user_id: int, total: float):
+    return availability_range(db, day, 1, master_user_id, total)[0]["slots"]
+
+
+def availability_range(db: Session, first_day: date, days: int, master_id: int, minutes: float):
+    start = datetime.combine(first_day, time.min)
+    rows = db.scalars(select(ScheduleSlot).where(
+        ScheduleSlot.master_user_id == master_id,
+        ScheduleSlot.starts_at >= start,
+        ScheduleSlot.starts_at < start + timedelta(days=days),
+    ).order_by(ScheduleSlot.starts_at)).all()
+    grouped = {}
+    for slot in rows:
+        grouped.setdefault(slot.starts_at.date(), []).append(slot)
+    now = datetime.now()
     result = []
-    for s in slots:
-        block = free_block(db, master_user_id, s.starts_at, total)
-        if block:
-            result.append({"slot_id": s.id, "starts_at": s.starts_at, "ends_at": block[-1].ends_at})
+    for offset in range(days):
+        day = first_day + timedelta(days=offset)
+        schedule = grouped.get(day, [])
+        available = []
+        for index, slot in enumerate(schedule):
+            if slot.starts_at <= now:
+                continue
+            end, duration = slot.starts_at, 0
+            for candidate in schedule[index:]:
+                if not candidate.is_available or candidate.starts_at != end:
+                    break
+                duration += slot_minutes(candidate)
+                end = candidate.ends_at
+                if duration >= minutes:
+                    available.append({"slot_id": slot.id, "starts_at": slot.starts_at, "ends_at": end})
+                    break
+        state = "red"
+        if available:
+            state = "green" if all(slot.is_available for slot in schedule) else "yellow"
+        result.append({"day": day, "state": state, "slots": available})
     return result
+
+
+@router.get("/availability-calendar")
+def availability_calendar(
+    day: date, master_user_id: int, service_ids: List[int] = Query(...),
+    days: int = Query(31, ge=1, le=31), db: Session = Depends(get_db),
+):
+    get_active_master(db, master_user_id)
+    total = sum(service.duration_minutes for service in get_active_services(db, service_ids))
+    return availability_range(db, day, days, master_user_id, total)
+
+
+@router.get("/{appointment_id}/reschedule-calendar")
+def reschedule_calendar(
+    appointment_id: int, day: date, master_user_id: int,
+    days: int = Query(31, ge=1, le=31),
+    user: User = Depends(require_roles("client", "admin")), db: Session = Depends(get_db),
+):
+    appointment = get_visible(db, appointment_id, user)
+    if appointment.status not in OPEN:
+        raise HTTPException(409, "Эту запись нельзя перенести")
+    get_active_master(db, master_user_id)
+    minutes = reschedule_duration(db, appointment)
+    return availability_range(db, day, days, master_user_id, minutes)
 
 
 @router.get("/{appointment_id}", response_model=AppointmentOut)
@@ -484,6 +574,7 @@ def reschedule_appointment(appointment_id: int, data: RescheduleIn,
     order = get_order(db, a.id)
     if order is not None:  # если новый слот у другого мастера, наряд переходит к нему
         order.master_user_id = block[0].master_user_id
+    a.status = "new"
     db.commit()
     db.refresh(a)
     return to_out(db, a)
@@ -507,7 +598,8 @@ def confirm_appointment(appointment_id: int, admin: User = Depends(require_roles
     a.status = "confirmed"
     # Наряд создаётся автоматически: работа по цене из каталога
     description = "Работы: " + "; ".join(names) if names else "Работы по записи"
-    create_order(db, a, master_id, admin.id, description)
+    if get_order(db, a.id) is None:
+        create_order(db, a, master_id, admin.id, description)
     db.commit()
     db.refresh(a)
     return to_out(db, a)
@@ -539,3 +631,42 @@ def complete_appointment(appointment_id: int,
     db.commit()
     db.refresh(a)
     return to_out(db, a)
+
+def set_admin_status(db: Session, appointment: Appointment, status: str, admin: User):
+    if status not in (*ACTIVE, "cancelled", "completed"):
+        raise HTTPException(422, "Недопустимый статус")
+    if status in ACTIVE:
+        vehicle = db.get(Vehicle, appointment.vehicle_id, with_for_update=True)
+        if vehicle.archived_at is not None:
+            raise HTTPException(409, "Автомобиль удалён из гаража")
+    if appointment.status == "cancelled" and status in ACTIVE:
+        first = db.get(ScheduleSlot, appointment.slot_id)
+        slots = db.scalars(select(ScheduleSlot).where(
+            ScheduleSlot.master_user_id == first.master_user_id,
+            ScheduleSlot.starts_at >= appointment.starts_at,
+            ScheduleSlot.ends_at <= appointment.ends_at,
+        ).order_by(ScheduleSlot.starts_at)).all()
+        if (not slots or slots[0].starts_at != appointment.starts_at
+                or slots[-1].ends_at != appointment.ends_at):
+            raise HTTPException(409, "Исходное время больше недоступно")
+        claim_slots(db, [slot.id for slot in slots])
+        reserve(db, appointment, slots)
+    apply_status(db, appointment, status)
+    if status in ("confirmed", "in_progress", "completed") and get_order(db, appointment.id) is None:
+        master_id = db.get(ScheduleSlot, appointment.slot_id).master_user_id
+        create_order(db, appointment, master_id, admin.id, "Работы по записи")
+
+
+class AdminStatusIn(BaseModel):
+    status: str
+
+
+@router.post("/{appointment_id}/status", response_model=AppointmentOut)
+def admin_status(appointment_id: int, data: AdminStatusIn,
+                 user: User = Depends(require_roles("admin")), db: Session = Depends(get_db)):
+    appointment = db.get(Appointment, appointment_id)
+    if appointment is None:
+        raise HTTPException(404, "Запись не найдена")
+    set_admin_status(db, appointment, data.status, user)
+    db.commit()
+    return to_out(db, appointment)

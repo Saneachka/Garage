@@ -1,3 +1,5 @@
+from datetime import date
+from backend.logic.list_filters import appointment_filters, customer_columns, search, with_customer
 from datetime import datetime
 from decimal import Decimal
 from typing import List, Optional
@@ -7,7 +9,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from backend.api.appointments import apply_status, get_active_master, role_code
+from backend.api.appointments import set_admin_status, apply_status, get_active_master, role_code
 from backend.api.auth import require_roles
 from backend.core.database import get_db
 from backend.core.models import Appointment, User, WorkOrder, WorkOrderPart
@@ -138,17 +140,24 @@ def create_work_order(data: WorkOrderIn, user: User = Depends(require_roles("adm
 
 @router.get("", response_model=List[WorkOrderOut])
 def list_work_orders(status: Optional[str] = None,
-                     user: User = Depends(require_roles("client", "master", "admin")),
+                     q: Optional[str] = None, date_from: Optional[date] = None, date_to: Optional[date] = None,
+                     vehicle_id: Optional[int] = None,
+                     appointment_status: Optional[str] = None, user: User = Depends(require_roles("client", "master", "admin")),
                      db: Session = Depends(get_db)):
-    query = select(WorkOrder)
+    query = select(WorkOrder).join(Appointment, Appointment.id == WorkOrder.appointment_id)
     code = role_code(user, db)
     if code == "master":
         query = query.where(WorkOrder.master_user_id == user.id)
     elif code == "client":
-        query = query.join(Appointment, Appointment.id == WorkOrder.appointment_id).where(
+        query = query.where(
             Appointment.client_user_id == user.id)
+    if vehicle_id is not None:
+        query = query.where(Appointment.vehicle_id == vehicle_id)
     if status:
         query = query.where(WorkOrder.status == status)
+    query = appointment_filters(query, appointment_status, date_from, date_to, None, WorkOrder.master_user_id)
+    if q and q.strip():
+        query = search(with_customer(query), q, WorkOrder.id, WorkOrder.work_description, *customer_columns)
     orders = db.scalars(query.order_by(WorkOrder.id.desc()).limit(500)).all()
     return [to_out(db, o) for o in orders]
 
@@ -180,6 +189,13 @@ def change_status(order_id: int, data: StatusIn,
                   user: User = Depends(require_roles("master", "admin")),
                   db: Session = Depends(get_db)):
     order = get_visible(db, order_id, user)
+    if role_code(user, db) == "admin":
+        if data.status not in ("new", "in_progress", "completed", "cancelled"):
+            raise HTTPException(422, "Недопустимый статус")
+        appointment = db.get(Appointment, order.appointment_id)
+        set_admin_status(db, appointment, "confirmed" if data.status == "new" else data.status, user)
+        db.commit()
+        return to_out(db, order)
     allowed = TRANSITIONS.get(order.status, set())
     if data.status not in allowed:
         raise HTTPException(
@@ -190,7 +206,10 @@ def change_status(order_id: int, data: StatusIn,
     if role_code(user, db) == "master" and data.status not in MASTER_ALLOWED:
         raise HTTPException(status_code=403, detail="Отменить наряд может только администратор")
     # Статус меняется и у записи, и у наряда одновременно
-    apply_status(db, db.get(Appointment, order.appointment_id), data.status)
+    appointment = db.get(Appointment, order.appointment_id)
+    if data.status == "in_progress" and appointment.status != "confirmed":
+        raise HTTPException(status_code=409, detail="Сначала подтвердите запись")
+    apply_status(db, appointment, data.status)
     db.commit()
     db.refresh(order)
     return to_out(db, order)
