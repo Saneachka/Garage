@@ -20,8 +20,8 @@ export function useResource(loader, deps=[]) {
  useEffect(()=>{let alive=true;setState({data:null,error:null,loading:true});Promise.resolve().then(loader).then(data=>{if(alive)setState({data,error:null,loading:false});}).catch(error=>{if(alive)setState({data:null,error,loading:false});});return()=>{alive=false;};},[...deps,version]);
  return {...state,reload:()=>setVersion(v=>v+1)};
 }
-export function Resource({resource,children}) {if(resource.loading)return <Loading/>;if(resource.error)return <><ErrorBox error={resource.error}/><Button kind="secondary" onClick={resource.reload}>Повторить</Button></>;return children(resource.data);}
-export function useSubmit(action) {
+export function Resource({resource,children}) {if(resource.loading)return <Loading/>;if(resource.error)return <><ErrorBox error={resource.error}/><Button type="button" kind="secondary" onClick={resource.reload}>Повторить</Button></>;return children(resource.data);}
+export function useSubmit(action,{notify=true}={}) {
  const [busy,setBusy]=useState(false);const [error,setError]=useState(null);const lock=useRef(false);
- return {busy,error,run:async event=>{event?.preventDefault();if(lock.current)return;lock.current=true;setBusy(true);setError(null);try{await action();}catch(e){setError(e);}finally{lock.current=false;setBusy(false);}}};
+ return {busy,error,run:async event=>{event?.preventDefault();if(lock.current)return;lock.current=true;setBusy(true);setError(null);try{await action();}catch(e){setError(e);if(notify)window.dispatchEvent(new CustomEvent("garage-submit-error",{detail:e.message||"Не удалось сохранить изменения"}));}finally{lock.current=false;setBusy(false);}}};
 }

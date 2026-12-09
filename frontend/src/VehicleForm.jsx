@@ -1,18 +1,33 @@
-import React,{useEffect,useState} from 'react';
+import React,{useState} from 'react';
+import {SearchPicker,normalizeMakeQuery} from './BookingControls';
 import {api} from './api';
 import {Field,Modal,Button,ErrorBox,useSubmit,useResource,Resource} from './ui';
-async function catalog(path) {
- const response = await fetch('https://vpic.nhtsa.dot.gov/api/vehicles/' + path + '?format=json', {signal: AbortSignal.timeout(12000)});
- if (!response.ok) throw Error('Справочник недоступен. Попробуйте ещё раз.');
- return (await response.json()).Results;
-}
+const vinFormatMessage = 'VIN: 17 символов, все буквы в верхнем регистре, без I, O и Q';
+
 export default function VehicleForm({initial={},user,onClose,onSave}){
  const [values,setValues]=useState({brand:initial.brand||'',model:initial.model||'',vin:initial.vin||'',plate_number:initial.plate_number||'',production_year:initial.production_year||'',client_user_id:''});
- const [makeId,setMakeId]=useState(''),[modelState,setModels]=useState({rows:[],loading:false,error:null}),[retry,setRetry]=useState(0),[search,setSearch]=useState('');
- const makes=useResource(()=>catalog('GetMakesForVehicleType/car').then(rows=>rows.map(r=>({id:r.MakeId,name:r.MakeName})).sort((a,b)=>a.name.localeCompare(b.name))));const clients=useResource(()=>user.role==='admin'?api('/users?role=client'):Promise.resolve([]),[user.role]);
- useEffect(()=>{if(!makeId){setModels({rows:[],loading:false,error:null});return;}let alive=true;setModels({rows:[],loading:true,error:null});catalog(`GetModelsForMakeId/${makeId}`).then(rows=>[...new Set(rows.map(r=>r.Model_Name).filter(Boolean))].sort()).then(rows=>{if(alive)setModels({rows,loading:false,error:null});}).catch(error=>{if(alive)setModels({rows:[],loading:false,error});});return()=>{alive=false;};},[makeId,retry]);
- const legacy=!!initial.id&&!makeId&&values.brand===initial.brand&&values.model===initial.model;
- const submit=useSubmit(async()=>{if(!legacy&&(!makeId||!modelState.rows.includes(values.model)))throw Error('Выберите марку и модель из справочника.');const {client_user_id,...vehicleValues}=values;await onSave({...vehicleValues,production_year:values.production_year?Number(values.production_year):null,vin:values.vin||null,plate_number:values.plate_number||null,...(user.role==='admin'&&!initial.id?{client_user_id:Number(values.client_user_id)}:{})});onClose();});
+ const [makeId,setMakeId]=useState(null);
+ const clients=useResource(()=>user.role==='admin'&&!initial.id?api('/users?role=client'):Promise.resolve([]),[user.role]);
+ const loadMakes=query=>{
+  return api('/vehicles/catalog/makes?'+new URLSearchParams({q:normalizeMakeQuery(query)}));
+ };
+ async function loadModels(query){
+  const id=makeId||(await loadMakes(values.brand)).find(make=>make.name.toLowerCase()===values.brand.toLowerCase())?.id;
+  if(!id)return [];
+  const models=await api(`/vehicles/catalog/makes/${id}/models`);
+  return models.filter(name=>name.toLowerCase().includes(query.trim().toLowerCase())).map(name=>({id:name,name}));
+ }
+ const vinError=values.vin&&(!/^[A-HJ-NPR-Z0-9]{17}$/.test(values.vin)||!/[A-Z]/.test(values.vin))
+  ? vinFormatMessage : '';
+ const submit=useSubmit(async()=>{if(!values.brand||!values.model)throw Error('Выберите марку и модель из справочника.');if(values.plate_number&&!/^[АВЕКМНОРСТУХ][0-9]{3}[АВЕКМНОРСТУХ]{2}[0-9]{2,3}$/.test(values.plate_number))throw Error('Госномер: А123ВС77 или А123ВС777, только кириллица.');
+ if(values.production_year&&(!Number.isInteger(Number(values.production_year))||Number(values.production_year)<1900||Number(values.production_year)>new Date().getFullYear()))throw Error('Проверьте год выпуска.');
+ const {client_user_id,...vehicleValues}=values;await onSave({...vehicleValues,production_year:values.production_year?Number(values.production_year):null,vin:values.vin||null,plate_number:values.plate_number||null,...(user.role==='admin'&&!initial.id?{client_user_id:Number(values.client_user_id)}:{})});onClose();},{notify:false});
+ const vinMessage=vinError||((submit.error?.status===422&&submit.error.message.includes(vinFormatMessage))?vinFormatMessage:"");
  const field=name=>({value:values[name],onChange:e=>setValues(v=>({...v,[name]:e.target.value}))});
- return <Modal title={initial.id?'Изменить автомобиль':'Новый автомобиль'} onClose={onClose}><form onSubmit={submit.run}>{legacy&&<p>Сохранённый автомобиль: {initial.brand} {initial.model}. Можно оставить прежние данные или выбрать новые из справочника.</p>}<Resource resource={makes}>{rows=><><Field label="Поиск марки" type="search" value={search} onChange={e=>setSearch(e.target.value)}/><Field label="Марка"><select required={!legacy} value={makeId} onChange={e=>{const id=e.target.value;setMakeId(id);setValues(v=>({...v,brand:rows.find(r=>String(r.id)===id)?.name||'',model:''}));}}><option value="">Выберите марку</option>{rows.filter(r=>String(r.id)===makeId||r.name.toLowerCase().includes(search.toLowerCase())).map(r=><option key={r.id} value={r.id}>{r.name}</option>)}</select></Field></>}</Resource><Field label="Модель"><select required={!legacy} disabled={!makeId||modelState.loading} {...field('model')}><option value="">{modelState.loading?'Загрузка моделей…':'Выберите модель'}</option>{legacy&&<option value={initial.model}>{initial.model}</option>}{modelState.rows.map(m=><option key={m} value={m}>{m}</option>)}</select></Field><ErrorBox error={modelState.error}/>{modelState.error&&<Button type="button" kind="secondary" onClick={()=>setRetry(v=>v+1)}>Повторить загрузку моделей</Button>}{makeId&&!modelState.loading&&!modelState.error&&!modelState.rows.length&&<p role="status">Для этой марки моделей нет. Выберите другую марку.</p>}{user.role==='admin'&&!initial.id&&<Resource resource={clients}>{rows=><Field label="Клиент"><select required {...field('client_user_id')}><option value="">Выберите клиента</option>{rows.map(c=><option key={c.id} value={c.id}>{c.full_name}</option>)}</select></Field>}</Resource>}<Field label="Госномер" maxLength={20} {...field('plate_number')}/><Field label="Год выпуска" type="number" min={1900} max={2100} {...field('production_year')}/><Field label="VIN · 17 символов" maxLength={17} minLength={17} {...field('vin')}/><ErrorBox error={submit.error}/><div className="form-actions"><Button type="button" kind="secondary" onClick={onClose}>Отмена</Button><Button loading={submit.busy} disabled={(!legacy&&(makes.loading||!!makes.error||modelState.loading||!!modelState.error))}>Сохранить</Button></div></form></Modal>;
+ return <Modal title={initial.id?'Изменить автомобиль':'Новый автомобиль'} onClose={onClose}><form onSubmit={event=>{if(vinError){event.preventDefault();return;}submit.run(event);}}><SearchPicker label="Марка" placeholder="Начните вводить марку" value={values.brand}
+ selectedLabel={values.brand} load={async query=>(await loadMakes(query)).map(make=>({...make,id:make.name,makeId:make.id}))}
+ onPick={make=>{setMakeId(make?.makeId||null);setValues(v=>({...v,brand:make?.name||'',model:make?.name===v.brand?v.model:''}));}}/>
+ <SearchPicker key={values.brand} label="Модель" placeholder="Начните вводить модель" value={values.model}
+ selectedLabel={values.model} load={loadModels} disabled={!values.brand}
+ onPick={model=>setValues(v=>({...v,model:model?.name||''}))}/>{user.role==='admin'&&!initial.id&&<Resource resource={clients}>{rows=><Field label="Клиент"><select required {...field('client_user_id')}><option value="">Выберите клиента</option>{rows.map(c=><option key={c.id} value={c.id}>{c.full_name}</option>)}</select></Field>}</Resource>}<Field label="Госномер" maxLength={20} {...field('plate_number')}/><Field label="Год выпуска" type="number" min={1900} max={new Date().getFullYear()} {...field('production_year')}/><Field label="VIN · 17 символов" aria-invalid={Boolean(vinMessage)} {...field('vin')}/><ErrorBox error={vinMessage}/>{!vinMessage&&<ErrorBox error={submit.error}/>}<div className="form-actions"><Button type="button" kind="secondary" onClick={onClose}>Отмена</Button><Button loading={submit.busy} disabled={Boolean(vinError)||!values.brand||!values.model}>Сохранить</Button></div></form></Modal>;
 }
